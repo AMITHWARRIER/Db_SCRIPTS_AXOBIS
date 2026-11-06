@@ -16177,3 +16177,503 @@ GO
 
 PRINT 'Section AO complete.';
 GO
+
+-- ============================================================
+-- Section AP (2026-10-24): ZATCA reporting for Sales Returns
+--
+-- New setting isZatcaReturnEnabled. When it is True (and the
+-- existing isZatca2Enabled is also True), every Sales Return saved
+-- in the Windows POS is queued in R_EinvoiceStatus as a credit note
+-- and sent by the normal auto-submit / Re Submit flow. Its status
+-- row is keyed 'SR-<return no>' so it never collides with the sale
+-- of the same number and date.
+--
+-- Seeded False so nothing changes on any site until it is switched
+-- on deliberately, the same way isZatca2Enabled is managed.
+-- ============================================================
+PRINT 'Section AP: ZATCA Sales Return setting...';
+GO
+
+IF NOT EXISTS (SELECT 1 FROM [dbo].[R_Settings] WHERE [Key] = 'isZatcaReturnEnabled')
+BEGIN
+    INSERT INTO [dbo].[R_Settings] ([Key], [Value])
+    VALUES ('isZatcaReturnEnabled', 'False');
+    PRINT 'Inserted setting isZatcaReturnEnabled successfully.';
+END
+ELSE
+BEGIN
+    PRINT 'Setting isZatcaReturnEnabled already exists.';
+END
+GO
+
+PRINT 'Section AP complete.';
+GO
+
+-- ============================================================
+-- Section AQ (2026-10-24): ZATCA Phase 2 for web Sales Invoices
+-- and Sales Returns (restaurant.Inv_SalesMaster, TRANSTYPE SI/SR)
+--
+-- Ported from the Inventory product's section 32 (same tables, same
+-- procedures, same menus), because the web ERP sales tables are
+-- identical in both products. POS bills (R_SalesMaster) are NOT
+-- covered here: the Windows POS keeps signing and reporting those.
+--
+-- Difference from Inventory: DineOut's R_Customer has no
+-- RegistrationNumber column, so a B2B buyer is identified by its
+-- VAT number only (CustRegistrationNumber is always NULL).
+--
+-- Nothing is signed until a branch is set up and switched on in
+-- ADMINISTRATION > ZATCA Setup (certificate imported, start date set).
+-- Re-runnable.
+-- ============================================================
+PRINT 'Section AQ: ZATCA Phase 2 for web sales...';
+GO
+
+-- AQ.1 tables ---------------------------------------------------------------
+IF OBJECT_ID('restaurant.ZatcaBranchSetup') IS NULL
+CREATE TABLE restaurant.ZatcaBranchSetup (
+    ID INT IDENTITY(1,1) PRIMARY KEY,
+    BranchID UNIQUEIDENTIFIER NOT NULL,
+    IsEnabled BIT NOT NULL CONSTRAINT DF_ZatcaBranchSetup_IsEnabled DEFAULT 0,
+    EnvironmentType INT NOT NULL CONSTRAINT DF_ZatcaBranchSetup_Env DEFAULT 2,   -- as the ZATCA SDK: 0 production, 1 simulation, 2 developer portal
+    StartDate DATE NULL,                                                         -- invoices dated on or after this go to ZATCA
+    SellerName NVARCHAR(200) NULL,
+    VATNumber VARCHAR(20) NULL,
+    CRNumber VARCHAR(20) NULL,
+    StreetName NVARCHAR(150) NULL,
+    BuildingNumber VARCHAR(10) NULL,
+    CitySubdivision NVARCHAR(150) NULL,
+    CityName NVARCHAR(100) NULL,
+    PostalZone VARCHAR(10) NULL,
+    CountryCode CHAR(2) NOT NULL CONSTRAINT DF_ZatcaBranchSetup_Country DEFAULT 'SA',
+    CertificateFileName NVARCHAR(260) NULL,
+    CertificateImportedDate DATETIME NULL,
+    GeneratedCsr NVARCHAR(MAX) NULL,
+    PrivateKey NVARCHAR(MAX) NULL,
+    CCSIDComplianceRequestId VARCHAR(50) NULL,
+    CCSIDBinaryToken NVARCHAR(MAX) NULL,
+    CCSIDSecret NVARCHAR(200) NULL,
+    PCSIDBinaryToken NVARCHAR(MAX) NULL,
+    PCSIDSecret NVARCHAR(200) NULL,
+    ICV INT NOT NULL CONSTRAINT DF_ZatcaBranchSetup_ICV DEFAULT 0,
+    PIH VARCHAR(100) NOT NULL CONSTRAINT DF_ZatcaBranchSetup_PIH DEFAULT 'NWZlY2ViNjZmZmM4NmYzOGQ5NTI3ODZjNmQ2OTZjNzljMmRiYzIzOWRkNGU5MWI0NjcyOWQ3M2EyN2ZiNTdlOQ==',
+    CreatedUser UNIQUEIDENTIFIER NULL,
+    CreatedDate DATETIME NOT NULL CONSTRAINT DF_ZatcaBranchSetup_CreatedDate DEFAULT GETDATE(),
+    UpdatedUser UNIQUEIDENTIFIER NULL,
+    UpdatedDate DATETIME NULL,
+    CONSTRAINT UQ_ZatcaBranchSetup_Branch UNIQUE (BranchID)
+);
+GO
+
+IF OBJECT_ID('restaurant.ZatcaInvoice') IS NULL
+CREATE TABLE restaurant.ZatcaInvoice (
+    ID INT IDENTITY(1,1) PRIMARY KEY,
+    GuID UNIQUEIDENTIFIER NOT NULL CONSTRAINT DF_ZatcaInvoice_GuID DEFAULT NEWID(),
+    BranchID UNIQUEIDENTIFIER NOT NULL,
+    SalesMasterGuID UNIQUEIDENTIFIER NOT NULL,
+    EntryNumber NVARCHAR(50) NULL,
+    TransType NVARCHAR(10) NULL,               -- SI / SR
+    InvoiceDate DATETIME NOT NULL,             -- issue date and time in the XML
+    DocumentType VARCHAR(10) NOT NULL,         -- SIMSI / STDSI / SIMCN / STDCN
+    IsStandard BIT NOT NULL,
+    EnvironmentType INT NOT NULL,
+    ICV INT NOT NULL,
+    UUID UNIQUEIDENTIFIER NOT NULL,
+    InvoiceHash VARCHAR(100) NOT NULL,
+    PIH VARCHAR(100) NOT NULL,
+    QRCode NVARCHAR(MAX) NULL,
+    SignedXml NVARCHAR(MAX) NOT NULL,
+    ClearedXml NVARCHAR(MAX) NULL,
+    Status VARCHAR(20) NOT NULL,               -- SIGNED / REPORTED / CLEARED / REJECTED / SEND_FAILED
+    ZatcaStatus NVARCHAR(50) NULL,             -- ZATCA's own status text, e.g. REPORTED, NOT_CLEARED
+    ResponseMsg NVARCHAR(MAX) NULL,
+    Attempts INT NOT NULL CONSTRAINT DF_ZatcaInvoice_Attempts DEFAULT 0,
+    SignedDate DATETIME NOT NULL CONSTRAINT DF_ZatcaInvoice_SignedDate DEFAULT GETDATE(),
+    SubmittedDate DATETIME NULL,
+    CONSTRAINT UQ_ZatcaInvoice_GuID UNIQUE (GuID),
+    CONSTRAINT UQ_ZatcaInvoice_Sale UNIQUE (SalesMasterGuID),
+    CONSTRAINT UQ_ZatcaInvoice_BranchICV UNIQUE (BranchID, ICV)
+);
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_ZatcaInvoice_Branch_Status' AND object_id = OBJECT_ID('restaurant.ZatcaInvoice'))
+    CREATE INDEX IX_ZatcaInvoice_Branch_Status ON restaurant.ZatcaInvoice (BranchID, Status);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_ZatcaInvoice_Branch_Date' AND object_id = OBJECT_ID('restaurant.ZatcaInvoice'))
+    CREATE INDEX IX_ZatcaInvoice_Branch_Date ON restaurant.ZatcaInvoice (BranchID, InvoiceDate);
+GO
+
+-- AQ.2 setup: list, save, certificate import, signing context ---------------
+CREATE OR ALTER PROCEDURE restaurant.Zatca_GetSetups
+AS
+BEGIN
+    SET NOCOUNT ON;
+    -- every branch, with its setup when there is one. The private key and the
+    -- secrets are never returned; the production certificate (PCSIDBinaryToken)
+    -- is, so the API can read its expiry, and the API does not pass it on.
+    SELECT  B.[GuID] AS BranchID, B.Name AS BranchName,
+            S.ID AS SetupID, ISNULL(S.IsEnabled, 0) AS IsEnabled, ISNULL(S.EnvironmentType, 2) AS EnvironmentType,
+            S.StartDate, S.SellerName, S.VATNumber, S.CRNumber, S.StreetName, S.BuildingNumber,
+            S.CitySubdivision, S.CityName, S.PostalZone, ISNULL(S.CountryCode, 'SA') AS CountryCode,
+            S.CertificateFileName, S.CertificateImportedDate, S.PCSIDBinaryToken,
+            CAST(CASE WHEN S.PrivateKey IS NOT NULL AND S.PCSIDBinaryToken IS NOT NULL AND S.PCSIDSecret IS NOT NULL THEN 1 ELSE 0 END AS BIT) AS HasCertificate,
+            ISNULL(S.ICV, 0) AS ICV, S.UpdatedDate,
+            ISNULL(Z.Signed, 0) AS SignedCount, ISNULL(Z.Done, 0) AS DoneCount,
+            ISNULL(Z.Pending, 0) AS PendingCount, ISNULL(Z.Rejected, 0) AS RejectedCount
+    FROM dbo.R_Branch B
+    LEFT JOIN restaurant.ZatcaBranchSetup S ON S.BranchID = B.[GuID]
+    LEFT JOIN (
+        SELECT BranchID, COUNT(*) AS Signed,
+               SUM(CASE WHEN Status IN ('REPORTED','CLEARED') THEN 1 ELSE 0 END) AS Done,
+               SUM(CASE WHEN Status IN ('SIGNED','SEND_FAILED') THEN 1 ELSE 0 END) AS Pending,
+               SUM(CASE WHEN Status = 'REJECTED' THEN 1 ELSE 0 END) AS Rejected
+        FROM restaurant.ZatcaInvoice GROUP BY BranchID
+    ) Z ON Z.BranchID = B.[GuID]
+    WHERE ISNULL(B.Deleted, 0) = 0
+    ORDER BY B.Name;
+END
+GO
+
+CREATE OR ALTER PROCEDURE restaurant.Zatca_SaveSetup
+    @BranchID UNIQUEIDENTIFIER,
+    @IsEnabled BIT,
+    @EnvironmentType INT,
+    @StartDate DATE = NULL,
+    @SellerName NVARCHAR(200) = NULL,
+    @VATNumber VARCHAR(20) = NULL,
+    @CRNumber VARCHAR(20) = NULL,
+    @StreetName NVARCHAR(150) = NULL,
+    @BuildingNumber VARCHAR(10) = NULL,
+    @CitySubdivision NVARCHAR(150) = NULL,
+    @CityName NVARCHAR(100) = NULL,
+    @PostalZone VARCHAR(10) = NULL,
+    @CountryCode CHAR(2) = 'SA',
+    @UpdatedUser UNIQUEIDENTIFIER = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    IF NOT EXISTS (SELECT 1 FROM dbo.R_Branch WHERE [GuID] = @BranchID)
+        THROW 51000, 'The branch was not found.', 1;
+
+    IF @IsEnabled = 1 AND NOT EXISTS (SELECT 1 FROM restaurant.ZatcaBranchSetup
+                                      WHERE BranchID = @BranchID AND PrivateKey IS NOT NULL
+                                        AND PCSIDBinaryToken IS NOT NULL AND PCSIDSecret IS NOT NULL)
+        THROW 51000, 'Import the branch''s CertificateInfo.json before switching ZATCA on.', 1;
+
+    IF EXISTS (SELECT 1 FROM restaurant.ZatcaBranchSetup WHERE BranchID = @BranchID)
+        UPDATE restaurant.ZatcaBranchSetup
+        SET IsEnabled = @IsEnabled, EnvironmentType = @EnvironmentType, StartDate = @StartDate,
+            SellerName = @SellerName, VATNumber = @VATNumber, CRNumber = @CRNumber,
+            StreetName = @StreetName, BuildingNumber = @BuildingNumber, CitySubdivision = @CitySubdivision,
+            CityName = @CityName, PostalZone = @PostalZone, CountryCode = ISNULL(@CountryCode, 'SA'),
+            UpdatedUser = @UpdatedUser, UpdatedDate = GETDATE()
+        WHERE BranchID = @BranchID;
+    ELSE
+        INSERT INTO restaurant.ZatcaBranchSetup
+            (BranchID, IsEnabled, EnvironmentType, StartDate, SellerName, VATNumber, CRNumber, StreetName,
+             BuildingNumber, CitySubdivision, CityName, PostalZone, CountryCode, CreatedUser, UpdatedUser, UpdatedDate)
+        VALUES (@BranchID, @IsEnabled, @EnvironmentType, @StartDate, @SellerName, @VATNumber, @CRNumber, @StreetName,
+             @BuildingNumber, @CitySubdivision, @CityName, @PostalZone, ISNULL(@CountryCode, 'SA'), @UpdatedUser, @UpdatedUser, GETDATE());
+END
+GO
+
+CREATE OR ALTER PROCEDURE restaurant.Zatca_ImportCertificate
+    @BranchID UNIQUEIDENTIFIER,
+    @FileName NVARCHAR(260) = NULL,
+    @EnvironmentType INT,
+    @GeneratedCsr NVARCHAR(MAX) = NULL,
+    @PrivateKey NVARCHAR(MAX),
+    @CCSIDComplianceRequestId VARCHAR(50) = NULL,
+    @CCSIDBinaryToken NVARCHAR(MAX) = NULL,
+    @CCSIDSecret NVARCHAR(200) = NULL,
+    @PCSIDBinaryToken NVARCHAR(MAX),
+    @PCSIDSecret NVARCHAR(200),
+    @ICV INT = 0,
+    @PIH VARCHAR(100) = NULL,
+    @UpdatedUser UNIQUEIDENTIFIER = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    IF NOT EXISTS (SELECT 1 FROM dbo.R_Branch WHERE [GuID] = @BranchID)
+        THROW 51000, 'The branch was not found.', 1;
+
+    -- The file's ICV / PIH (the chain the certificate was last used with) is
+    -- taken only while the branch has signed nothing here; after that the
+    -- chain in this database is the one that counts.
+    DECLARE @TakeChain BIT = CASE WHEN EXISTS (SELECT 1 FROM restaurant.ZatcaInvoice WHERE BranchID = @BranchID) THEN 0 ELSE 1 END;
+
+    IF NOT EXISTS (SELECT 1 FROM restaurant.ZatcaBranchSetup WHERE BranchID = @BranchID)
+        INSERT INTO restaurant.ZatcaBranchSetup (BranchID, CreatedUser) VALUES (@BranchID, @UpdatedUser);
+
+    UPDATE restaurant.ZatcaBranchSetup
+    SET EnvironmentType = @EnvironmentType,
+        CertificateFileName = @FileName, CertificateImportedDate = GETDATE(),
+        GeneratedCsr = @GeneratedCsr, PrivateKey = @PrivateKey,
+        CCSIDComplianceRequestId = @CCSIDComplianceRequestId, CCSIDBinaryToken = @CCSIDBinaryToken, CCSIDSecret = @CCSIDSecret,
+        PCSIDBinaryToken = @PCSIDBinaryToken, PCSIDSecret = @PCSIDSecret,
+        ICV = CASE WHEN @TakeChain = 1 THEN ISNULL(@ICV, 0) ELSE ICV END,
+        PIH = CASE WHEN @TakeChain = 1 AND NULLIF(@PIH, '') IS NOT NULL THEN @PIH ELSE PIH END,
+        UpdatedUser = @UpdatedUser, UpdatedDate = GETDATE()
+    WHERE BranchID = @BranchID;
+
+    SELECT ICV, PIH, @TakeChain AS ChainFromFile FROM restaurant.ZatcaBranchSetup WHERE BranchID = @BranchID;
+END
+GO
+
+CREATE OR ALTER PROCEDURE restaurant.Zatca_GetContext
+    @BranchID UNIQUEIDENTIFIER
+AS
+BEGIN
+    SET NOCOUNT ON;
+    -- everything signing and sending need, secrets included (API use only)
+    SELECT S.*, B.Name AS BranchName
+    FROM restaurant.ZatcaBranchSetup S
+    INNER JOIN dbo.R_Branch B ON B.[GuID] = S.BranchID
+    WHERE S.BranchID = @BranchID;
+END
+GO
+
+-- AQ.3 the sale as the XML needs it -----------------------------------------
+CREATE OR ALTER PROCEDURE restaurant.Zatca_GetSale
+    @SalesGuID UNIQUEIDENTIFIER
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SELECT  SM.ID, SM.[GuID], SM.BranchID, SM.EntryNumber, SM.TRANSTYPE AS TransType, SM.INVDATE AS InvDate,
+            SM.CreatedDate, SM.REFNO AS RefNo, SM.TERMS AS Terms, SM.CUSTOMER AS CustomerID,
+            SM.CUSTOMERNAME AS CustomerName, SM.CASH AS Cash, SM.CARD AS Card, SM.BANK AS Bank, SM.UPI AS Upi,
+            SM.PAID AS Paid, SM.PAYMENTMODE AS PaymentMode, SM.AdditionalAmt, SM.DiscAmt, SM.RoundOff,
+            SM.GrossTotal, SM.DiscountTotal, SM.TaxTotal, SM.NetTotal, ISNULL(SM.Deleted, 0) AS Deleted,
+            C.Name AS CustName, C.FullName AS CustFullName, C.GSTNo AS CustVATNumber,
+            CAST(NULL AS VARCHAR(150)) AS CustRegistrationNumber, C.Address1 AS CustAddress1, C.Address2 AS CustAddress2,
+            C.Address3 AS CustAddress3, C.City AS CustCity, C.PIN AS CustPostalZone,
+            ORIG.INVDATE AS OriginalInvDate
+    FROM restaurant.Inv_SalesMaster SM
+    LEFT JOIN dbo.R_Customer C ON C.[GuID] = SM.CUSTOMER
+    OUTER APPLY (SELECT TOP 1 O.INVDATE FROM restaurant.Inv_SalesMaster O
+                 WHERE SM.TRANSTYPE = 'SR' AND O.BranchID = SM.BranchID AND O.EntryNumber = SM.REFNO
+                   AND O.TRANSTYPE = 'SI' AND ISNULL(O.Deleted, 0) = 0
+                 ORDER BY O.ID DESC) ORIG
+    WHERE SM.[GuID] = @SalesGuID;
+
+    SELECT  SD.ID, ISNULL(NULLIF(LTRIM(RTRIM(SD.DETAILS)), ''), P.Description1) AS ProductName,
+            U.Name AS UnitName, SD.QTY AS Quantity, SD.PRICE AS Price, SD.DiscAmt, SD.Gross,
+            ISNULL(SD.TaxPercentage, 0) AS TaxPercentage, SD.TAXAMT AS TaxAmt, SD.NetAmt, ISNULL(SD.FOC, 0) AS Foc
+    FROM restaurant.Inv_SalesDetail SD
+    LEFT JOIN dbo.ProductMaster P ON P.[GuID] = SD.ProductID
+    LEFT JOIN dbo.R_Unit U ON U.[GuID] = SD.UNIT
+    WHERE SD.MasterID = @SalesGuID AND ISNULL(SD.Deleted, 0) = 0
+    ORDER BY SD.ID;
+END
+GO
+
+-- AQ.4 signing: store the signed invoice and move the branch's chain on -----
+CREATE OR ALTER PROCEDURE restaurant.Zatca_SaveSigned
+    @BranchID UNIQUEIDENTIFIER,
+    @SalesGuID UNIQUEIDENTIFIER,
+    @EntryNumber NVARCHAR(50),
+    @TransType NVARCHAR(10),
+    @InvoiceDate DATETIME,
+    @DocumentType VARCHAR(10),
+    @IsStandard BIT,
+    @EnvironmentType INT,
+    @ICV INT,
+    @UUID UNIQUEIDENTIFIER,
+    @InvoiceHash VARCHAR(100),
+    @PIH VARCHAR(100),
+    @QRCode NVARCHAR(MAX) = NULL,
+    @SignedXml NVARCHAR(MAX)
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        DECLARE @CurICV INT, @CurPIH VARCHAR(100);
+        SELECT @CurICV = ICV, @CurPIH = PIH
+        FROM restaurant.ZatcaBranchSetup WITH (UPDLOCK, HOLDLOCK)
+        WHERE BranchID = @BranchID;
+
+        IF @CurICV IS NULL
+            THROW 51000, 'The branch has no ZATCA setup.', 1;
+        IF EXISTS (SELECT 1 FROM restaurant.ZatcaInvoice WHERE SalesMasterGuID = @SalesGuID)
+            THROW 51000, 'This invoice is already signed for ZATCA.', 1;
+        IF @CurICV + 1 <> @ICV OR @CurPIH <> @PIH
+            THROW 51000, 'The branch''s ZATCA invoice chain moved on while signing. Try again.', 1;
+
+        INSERT INTO restaurant.ZatcaInvoice
+            (BranchID, SalesMasterGuID, EntryNumber, TransType, InvoiceDate, DocumentType, IsStandard, EnvironmentType,
+             ICV, UUID, InvoiceHash, PIH, QRCode, SignedXml, Status)
+        VALUES (@BranchID, @SalesGuID, @EntryNumber, @TransType, @InvoiceDate, @DocumentType, @IsStandard, @EnvironmentType,
+             @ICV, @UUID, @InvoiceHash, @PIH, @QRCode, @SignedXml, 'SIGNED');
+
+        DECLARE @NewID INT = SCOPE_IDENTITY();
+
+        UPDATE restaurant.ZatcaBranchSetup SET ICV = @ICV, PIH = @InvoiceHash WHERE BranchID = @BranchID;
+
+        COMMIT TRANSACTION;
+        SELECT @NewID AS ID;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH
+END
+GO
+
+-- AQ.5 the worker's queues ---------------------------------------------------
+CREATE OR ALTER PROCEDURE restaurant.Zatca_GetToSign
+    @Limit INT = 50,
+    @DelayMinutes INT = 10
+AS
+BEGIN
+    SET NOCOUNT ON;
+    -- invoices and returns of switched-on branches, dated from the branch's
+    -- start date, a few minutes old (so a quick correction after saving is
+    -- still possible), and not signed yet; oldest first
+    SELECT TOP (@Limit) SM.[GuID] AS SalesGuID, SM.BranchID
+    FROM restaurant.Inv_SalesMaster SM
+    INNER JOIN restaurant.ZatcaBranchSetup S ON S.BranchID = SM.BranchID AND S.IsEnabled = 1
+               AND S.StartDate IS NOT NULL AND S.PCSIDBinaryToken IS NOT NULL
+    WHERE SM.TRANSTYPE IN ('SI', 'SR')
+      AND ISNULL(SM.Deleted, 0) = 0
+      AND CAST(SM.INVDATE AS DATE) >= S.StartDate
+      AND SM.CreatedDate <= DATEADD(MINUTE, -@DelayMinutes, GETDATE())
+      AND NOT EXISTS (SELECT 1 FROM restaurant.ZatcaInvoice Z WHERE Z.SalesMasterGuID = SM.[GuID])
+    ORDER BY SM.ID;
+END
+GO
+
+CREATE OR ALTER PROCEDURE restaurant.Zatca_GetToSend
+    @Limit INT = 50,
+    @MaxAttempts INT = 20
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SELECT TOP (@Limit) Z.ID
+    FROM restaurant.ZatcaInvoice Z
+    INNER JOIN restaurant.ZatcaBranchSetup S ON S.BranchID = Z.BranchID AND S.IsEnabled = 1
+    WHERE Z.Status IN ('SIGNED', 'SEND_FAILED') AND Z.Attempts < @MaxAttempts
+    ORDER BY Z.BranchID, Z.ICV;
+END
+GO
+
+CREATE OR ALTER PROCEDURE restaurant.Zatca_GetInvoice
+    @ID INT = NULL,
+    @SalesGuID UNIQUEIDENTIFIER = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SELECT Z.*
+    FROM restaurant.ZatcaInvoice Z
+    WHERE (@ID IS NOT NULL AND Z.ID = @ID) OR (@ID IS NULL AND Z.SalesMasterGuID = @SalesGuID);
+END
+GO
+
+CREATE OR ALTER PROCEDURE restaurant.Zatca_SaveResult
+    @ID INT,
+    @Status VARCHAR(20),
+    @ZatcaStatus NVARCHAR(50) = NULL,
+    @ResponseMsg NVARCHAR(MAX) = NULL,
+    @ClearedXml NVARCHAR(MAX) = NULL,
+    @QRCode NVARCHAR(MAX) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    UPDATE restaurant.ZatcaInvoice
+    SET Status = @Status, ZatcaStatus = @ZatcaStatus, ResponseMsg = @ResponseMsg,
+        ClearedXml = ISNULL(@ClearedXml, ClearedXml), QRCode = ISNULL(@QRCode, QRCode),
+        Attempts = Attempts + 1, SubmittedDate = GETDATE()
+    WHERE ID = @ID;
+END
+GO
+
+-- AQ.6 ZATCA Report ----------------------------------------------------------
+CREATE OR ALTER PROCEDURE restaurant.Zatca_GetInvoices
+    @BranchID UNIQUEIDENTIFIER,
+    @FromDate DATE,
+    @ToDate DATE,
+    @Status VARCHAR(20) = NULL       -- NULL all, 'PENDING' = SIGNED + SEND_FAILED, 'UNSIGNED' = not signed yet
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @Start DATE = (SELECT StartDate FROM restaurant.ZatcaBranchSetup WHERE BranchID = @BranchID);
+
+    -- 1) the invoices: signed ones with their ZATCA state, plus the eligible
+    --    invoices that are not signed yet
+    SELECT * FROM (
+        SELECT  Z.ID, Z.SalesMasterGuID AS SalesGuID, Z.EntryNumber, Z.TransType, Z.InvoiceDate, Z.DocumentType,
+                Z.IsStandard, Z.ICV, Z.UUID, Z.InvoiceHash, Z.Status, Z.ZatcaStatus, Z.ResponseMsg, Z.Attempts,
+                Z.SignedDate, Z.SubmittedDate, SM.CUSTOMERNAME AS CustomerName, SM.NetTotal, SM.TaxTotal
+        FROM restaurant.ZatcaInvoice Z
+        LEFT JOIN restaurant.Inv_SalesMaster SM ON SM.[GuID] = Z.SalesMasterGuID
+        WHERE Z.BranchID = @BranchID AND CAST(Z.InvoiceDate AS DATE) BETWEEN @FromDate AND @ToDate
+        UNION ALL
+        SELECT  NULL, SM.[GuID], SM.EntryNumber, SM.TRANSTYPE, SM.INVDATE, NULL, NULL, NULL, NULL, NULL,
+                'UNSIGNED', NULL, NULL, 0, NULL, NULL, SM.CUSTOMERNAME, SM.NetTotal, SM.TaxTotal
+        FROM restaurant.Inv_SalesMaster SM
+        WHERE SM.BranchID = @BranchID AND @Start IS NOT NULL
+          AND SM.TRANSTYPE IN ('SI', 'SR') AND ISNULL(SM.Deleted, 0) = 0
+          AND CAST(SM.INVDATE AS DATE) >= @Start
+          AND CAST(SM.INVDATE AS DATE) BETWEEN @FromDate AND @ToDate
+          AND NOT EXISTS (SELECT 1 FROM restaurant.ZatcaInvoice Z WHERE Z.SalesMasterGuID = SM.[GuID])
+    ) X
+    WHERE @Status IS NULL
+       OR X.Status = @Status
+       OR (@Status = 'PENDING' AND X.Status IN ('SIGNED', 'SEND_FAILED'))
+    ORDER BY X.InvoiceDate DESC, X.ICV DESC;
+
+    -- 2) the year of @ToDate at a glance
+    SELECT  COUNT(*) AS Total,
+            SUM(CASE WHEN Status IN ('REPORTED', 'CLEARED') THEN 1 ELSE 0 END) AS Done,
+            SUM(CASE WHEN Status IN ('SIGNED', 'SEND_FAILED') THEN 1 ELSE 0 END) AS Pending,
+            SUM(CASE WHEN Status = 'REJECTED' THEN 1 ELSE 0 END) AS Rejected
+    FROM restaurant.ZatcaInvoice
+    WHERE BranchID = @BranchID AND YEAR(InvoiceDate) = YEAR(@ToDate);
+END
+GO
+
+-- AQ.7 menu: ADMINISTRATION > ZATCA Setup, REPORTS > SALES > ZATCA Report ----
+DECLARE @Admin INT = (SELECT TOP 1 ParentID FROM restaurant.WebMenu WHERE Url = '/Administration/Company/Index');
+DECLARE @Company INT = (SELECT TOP 1 ID FROM restaurant.WebMenu WHERE Url = '/Administration/Company/Index');
+DECLARE @SalesReports INT = (SELECT TOP 1 ParentID FROM restaurant.WebMenu WHERE Url = '/Reports/SalesReport/Index');
+DECLARE @SalesReport INT = (SELECT TOP 1 ID FROM restaurant.WebMenu WHERE Url = '/Reports/SalesReport/Index');
+DECLARE @Menu INT;
+
+IF @Admin IS NOT NULL AND NOT EXISTS (SELECT 1 FROM restaurant.WebMenu WHERE Url = '/Administration/Zatca/Setup')
+BEGIN
+    INSERT INTO restaurant.WebMenu (GuID, Name, ParentID, Url, Icon, Class, IsSubMenu, SpanClass, btnClass, OnClick, ControllerName, IsActive)
+    VALUES (NEWID(), 'ZATCA Setup', @Admin, '/Administration/Zatca/Setup', 'Shield', NULL, 1, NULL, NULL, NULL, 'Zatca', 1);
+    SET @Menu = SCOPE_IDENTITY();
+    INSERT INTO restaurant.UserWebMenuPermission (GuID, UserTypeID, MenuID, [View], [Add], Edit, Deletion)
+    SELECT NEWID(), P.UserTypeID, @Menu, P.[View], P.[Add], P.Edit, P.Deletion
+    FROM restaurant.UserWebMenuPermission P WHERE P.MenuID = @Company;
+END
+
+IF @SalesReports IS NOT NULL AND NOT EXISTS (SELECT 1 FROM restaurant.WebMenu WHERE Url = '/Reports/ZatcaReport')
+BEGIN
+    INSERT INTO restaurant.WebMenu (GuID, Name, ParentID, Url, Icon, Class, IsSubMenu, SpanClass, btnClass, OnClick, ControllerName, IsActive)
+    VALUES (NEWID(), 'ZATCA Report', @SalesReports, '/Reports/ZatcaReport', 'FileText', NULL, 1, NULL, NULL, NULL, 'ZatcaReport', 1);
+    SET @Menu = SCOPE_IDENTITY();
+    INSERT INTO restaurant.UserWebMenuPermission (GuID, UserTypeID, MenuID, [View], [Add], Edit, Deletion)
+    SELECT NEWID(), P.UserTypeID, @Menu, P.[View], P.[Add], P.Edit, P.Deletion
+    FROM restaurant.UserWebMenuPermission P WHERE P.MenuID = @SalesReport;
+END
+
+-- System and Admin get full rights on both
+UPDATE P SET [View] = 1, [Add] = 1, Edit = 1, Deletion = 1
+FROM restaurant.UserWebMenuPermission P
+INNER JOIN dbo.R_UserType T ON T.ID = P.UserTypeID AND ISNULL(T.Deleted, 0) = 0 AND T.Name IN ('System', 'Admin')
+INNER JOIN restaurant.WebMenu W ON W.ID = P.MenuID AND W.Url IN ('/Administration/Zatca/Setup', '/Reports/ZatcaReport');
+
+INSERT INTO restaurant.UserWebMenuPermission (GuID, UserTypeID, MenuID, [View], [Add], Edit, Deletion)
+SELECT NEWID(), T.ID, W.ID, 1, 1, 1, 1
+FROM dbo.R_UserType T
+CROSS JOIN restaurant.WebMenu W
+WHERE ISNULL(T.Deleted, 0) = 0 AND T.Name IN ('System', 'Admin')
+  AND W.Url IN ('/Administration/Zatca/Setup', '/Reports/ZatcaReport')
+  AND NOT EXISTS (SELECT 1 FROM restaurant.UserWebMenuPermission P WHERE P.MenuID = W.ID AND P.UserTypeID = T.ID);
+GO
+
+PRINT 'Section AQ complete.';
+GO
