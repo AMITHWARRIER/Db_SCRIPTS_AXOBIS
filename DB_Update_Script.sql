@@ -16677,3 +16677,175 @@ GO
 
 PRINT 'Section AQ complete.';
 GO
+
+-- ============================================================
+-- Section AR (2026-11-19): Option to stop the table change print
+--
+-- New setting IsTableChangePrintDisabled. When True, moving an order
+-- to another table (POS or TAB) no longer prints the "TABLE CHANGE"
+-- ticket in the kitchen. Items added in the same save still print
+-- their normal KOT.
+--
+-- Seeded False so the current behaviour (ticket prints) is kept until
+-- a site switches it on.
+-- ============================================================
+PRINT 'Section AR: Table change print setting...';
+GO
+
+IF NOT EXISTS (SELECT 1 FROM [dbo].[R_Settings] WHERE [Key] = 'IsTableChangePrintDisabled')
+BEGIN
+    INSERT INTO [dbo].[R_Settings] ([Key], [Value])
+    VALUES ('IsTableChangePrintDisabled', 'False');
+    PRINT 'Inserted setting IsTableChangePrintDisabled successfully.';
+END
+ELSE
+BEGIN
+    PRINT 'Setting IsTableChangePrintDisabled already exists.';
+END
+GO
+
+PRINT 'Section AR complete.';
+GO
+
+-- ============================================================
+-- Section AS (2026-11-27): Next document number from the server
+--
+-- New SP restaurant.GetNextDocumentNumber returns the next entry
+-- number for one web document type in one branch. The web screens
+-- used to download every document (with all lines) just to work out
+-- "highest number + 1" in the browser, which made Sales Invoice and
+-- the other screens slow to open. The API now also uses this SP when
+-- it saves a new document, so two users saving at the same time no
+-- longer get the same number.
+--
+-- @DocType  prefix  table.column
+--   SQ DN SI SR     restaurant.Inv_SalesMaster.EntryNumber
+--   PO GR PI PR     restaurant.Purchase.EntryNumber
+--   WP              restaurant.Inv_ProductionMaster.EntryNo
+--   ADJ (no prefix) restaurant.Inv_StcokAdjustmentMaster.[No]
+--   TRF (no prefix) restaurant.Inv_StcokTransferMaster.Invoiceno
+--   OPN (no prefix) dbo.OpeningStockMaster.EntryNo
+--
+-- Only numbers of the form <prefix><digits> count, so the Windows
+-- app's "WD-00006" production numbers no longer push web production
+-- numbers up. Deleted documents still count, so a number is never
+-- given out twice. Read-only; safe to re-run.
+-- ============================================================
+PRINT 'Section AS: Next document number SP...';
+GO
+
+CREATE OR ALTER PROCEDURE [restaurant].[GetNextDocumentNumber]
+(
+    @BranchID VARCHAR(100),
+    @DocType  NVARCHAR(10)
+)
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE @Prefix NVARCHAR(10) =
+        CASE WHEN @DocType IN ('ADJ','TRF','OPN') THEN '' ELSE @DocType END;
+    DECLARE @PLen INT = LEN(@Prefix);
+    DECLARE @Max BIGINT = NULL;
+
+    -- Candidate numbers: <prefix> followed by 1-18 digits and nothing else.
+    DECLARE @Nos TABLE (No NVARCHAR(100));
+
+    IF @DocType IN ('SQ','DN','SI','SR')
+        INSERT INTO @Nos SELECT EntryNumber FROM [restaurant].[Inv_SalesMaster]
+        WHERE BranchID = @BranchID AND EntryNumber LIKE @Prefix + '[0-9]%';
+    ELSE IF @DocType IN ('PO','GR','PI','PR')
+        INSERT INTO @Nos SELECT EntryNumber FROM [restaurant].[Purchase]
+        WHERE BranchID = @BranchID AND EntryNumber LIKE @Prefix + '[0-9]%';
+    ELSE IF @DocType = 'WP'
+        INSERT INTO @Nos SELECT EntryNo FROM [restaurant].[Inv_ProductionMaster]
+        WHERE BranchID = @BranchID AND EntryNo LIKE 'WP[0-9]%';
+    ELSE IF @DocType = 'ADJ'
+        INSERT INTO @Nos SELECT [No] FROM [restaurant].[Inv_StcokAdjustmentMaster]
+        WHERE BranchID = @BranchID;
+    ELSE IF @DocType = 'TRF'
+        INSERT INTO @Nos SELECT Invoiceno FROM [restaurant].[Inv_StcokTransferMaster]
+        WHERE BranchID = @BranchID;
+    ELSE IF @DocType = 'OPN'
+        INSERT INTO @Nos SELECT EntryNo FROM [dbo].[OpeningStockMaster]
+        WHERE BranchID = @BranchID;
+    ELSE
+    BEGIN
+        RAISERROR('GetNextDocumentNumber: unknown document type %s', 16, 1, @DocType);
+        RETURN;
+    END
+
+    SELECT @Max = MAX(CASE
+                        WHEN LEN(No) BETWEEN @PLen + 1 AND @PLen + 18
+                         AND SUBSTRING(No, @PLen + 1, 100) NOT LIKE '%[^0-9]%'
+                        THEN CAST(SUBSTRING(No, @PLen + 1, 100) AS BIGINT)
+                      END)
+    FROM @Nos
+    WHERE LEFT(No, @PLen) = @Prefix;
+
+    SELECT @Prefix + CAST(ISNULL(@Max, 0) + 1 AS NVARCHAR(30)) AS NextNumber;
+END
+GO
+PRINT 'Created or altered SP GetNextDocumentNumber.';
+GO
+
+PRINT 'Section AS complete.';
+GO
+
+-- ============================================================
+-- Section AT (2026-11-27): Purchase list returns only this branch's lines
+--
+-- restaurant.Purchase_GetAll returned the purchases of one branch, but
+-- the lines (second result) of EVERY purchase in the database, for all
+-- branches and including deleted purchases. The web purchase screens
+-- call it for every list and every "copy from Order / Goods Receipt",
+-- so purchase screens got slower as the database grew.
+--
+-- Now the lines are limited to the purchases returned in the first
+-- result (same branch, not deleted). Result columns are unchanged.
+-- Two indexes are added (only if missing) so the branch and line
+-- lookups don't scan the whole tables.
+-- Re-runnable.
+-- ============================================================
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_Purchase_BranchID' AND object_id = OBJECT_ID('restaurant.Purchase'))
+    CREATE NONCLUSTERED INDEX IX_Purchase_BranchID ON restaurant.Purchase (BranchID, Deleted);
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_PurchaseDetail_MasterID' AND object_id = OBJECT_ID('restaurant.PurchaseDetail'))
+    CREATE NONCLUSTERED INDEX IX_PurchaseDetail_MasterID ON restaurant.PurchaseDetail (MasterID, Deleted);
+GO
+
+CREATE OR ALTER PROCEDURE [restaurant].[Purchase_GetAll]
+(
+    @BranchID UNIQUEIDENTIFIER = NULL
+)
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    SELECT P.ID,P.[GuID],P.BranchID,SupplierID,PaymentType,TransTypeID,GRNNo,EntryDate,InvoiceDate,InvoiceNo,ShipmentNo,ShipmentTerms,Remarks
+    ,Addition,Discount,RoundOff,AdvancePaid,CessAmount,GrossTotal,DiscountTotal,TaxTotal,NetTotal,S.[Name] AS SupplierName ,ReferenceType,
+    EntryNumber,Duedate
+    FROM restaurant.Purchase P
+    LEFT OUTER JOIN restaurant.Supplier S ON S.[GuID] = P.SupplierID
+    WHERE P.Deleted = 0
+    AND P.BranchID = @BranchID
+
+    -- Only the lines of the purchases above (was: every line in the database)
+    SELECT PD.MasterID,PD.ProductID,P.[Name], P.HSNCode,PD.UnitID,PD.Batch,PD.ExpiryDate,PD.Quantity,PD.Rate,PD.MRP,PD.FOC
+    ,PD.DiscPercentage,PD.DiscAmount,PD.TaxID,PD.TaxPercentage,PD.TaxAmount,PD.Gross,PD.TotalAmount,P.RefCode
+    FROM restaurant.PurchaseDetail PD
+    INNER JOIN restaurant.Purchase M ON M.[GuID] = PD.MasterID
+        AND M.Deleted = 0
+        AND M.BranchID = @BranchID
+    INNER JOIN restaurant.Product P ON P.[GuID] = PD.ProductID
+    WHERE PD.Deleted = 0
+END
+GO
+
+PRINT 'Altered SP Purchase_GetAll (lines limited to the branch).';
+GO
+
+PRINT 'Section AT complete.';
+GO
